@@ -1,6 +1,7 @@
 package com.birdflop.chestshoprefund;
 
 import com.Acrobot.ChestShop.ChestShop;
+import com.Acrobot.ChestShop.Events.Economy.CurrencyTransferEvent;
 import com.Acrobot.ChestShop.Events.TransactionEvent;
 import com.google.common.collect.ImmutableMap;
 import com.wfector.notifier.ChestShopNotifier;
@@ -12,12 +13,15 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.logging.Level;
 
 public final class ChestShopRefund extends JavaPlugin {
     public static ChestShopRefund plugin = null;
     public static ChestShopNotifier csn = null;
     public static HashMap<Integer, TransactionEvent> transactions = new HashMap<>();
+    public static HashMap<Integer, CurrencyTransferEvent> transfers = new HashMap<>();
+    public static HashMap<Integer, UUID> taxAccounts = new HashMap<>();
     public static boolean debug = false;
 
 

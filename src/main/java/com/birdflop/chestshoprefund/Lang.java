@@ -2,7 +2,15 @@ package com.birdflop.chestshoprefund;
 
 import com.google.common.base.Throwables;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.KeybindComponent;
+import net.kyori.adventure.text.TextComponent;
+import net.kyori.adventure.text.TranslatableComponent;
+import net.kyori.adventure.text.event.HoverEvent;
+import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.text.minimessage.MiniMessage;
+import net.md_5.bungee.api.ChatColor;
+import net.md_5.bungee.api.chat.BaseComponent;
+import net.md_5.bungee.api.chat.ClickEvent;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.InvalidConfigurationException;
@@ -79,7 +87,64 @@ public class Lang {
      */
     public static void sendMessage(@NotNull CommandSender recipient, String message) {
         Component component = MiniMessage.miniMessage().deserialize(message);
-        recipient.sendMessage(component);
+        recipient.spigot().sendMessage(toBungee(component));
+    }
+
+    /**
+     * Makes text safe to insert into a MiniMessage string, which can't contain legacy color codes
+     */
+    public static String escape(String text) {
+        return MiniMessage.miniMessage().escapeTags(ChatColor.stripColor(text));
+    }
+
+    /**
+     * Spigot doesn't have Adventure, but both Spigot and Paper can send these components
+     */
+    private static BaseComponent toBungee(Component component) {
+        BaseComponent result;
+        if (component instanceof TextComponent) {
+            result = new net.md_5.bungee.api.chat.TextComponent(((TextComponent) component).content());
+        } else if (component instanceof TranslatableComponent) {
+            TranslatableComponent translatable = (TranslatableComponent) component;
+            result = new net.md_5.bungee.api.chat.TranslatableComponent(translatable.key(),
+                    translatable.arguments().stream().map(arg -> toBungee(arg.asComponent())).toArray());
+        } else if (component instanceof KeybindComponent) {
+            result = new net.md_5.bungee.api.chat.KeybindComponent(((KeybindComponent) component).keybind());
+        } else {
+            result = new net.md_5.bungee.api.chat.TextComponent("");
+        }
+
+        if (component.color() != null) result.setColor(ChatColor.of(component.color().asHexString()));
+        result.setBold(toBoolean(component, TextDecoration.BOLD));
+        result.setItalic(toBoolean(component, TextDecoration.ITALIC));
+        result.setUnderlined(toBoolean(component, TextDecoration.UNDERLINED));
+        result.setStrikethrough(toBoolean(component, TextDecoration.STRIKETHROUGH));
+        result.setObfuscated(toBoolean(component, TextDecoration.OBFUSCATED));
+        result.setInsertion(component.insertion());
+
+        net.kyori.adventure.text.event.ClickEvent click = component.clickEvent();
+        if (click != null) {
+            try {
+                result.setClickEvent(new ClickEvent(ClickEvent.Action.valueOf(click.action().name()), click.value()));
+            } catch (IllegalArgumentException | UnsupportedOperationException ignored) {
+                // This click action doesn't exist on this server version
+            }
+        }
+        HoverEvent<?> hover = component.hoverEvent();
+        if (hover != null && hover.value() instanceof Component) {
+            result.setHoverEvent(new net.md_5.bungee.api.chat.HoverEvent(net.md_5.bungee.api.chat.HoverEvent.Action.SHOW_TEXT,
+                    new net.md_5.bungee.api.chat.hover.content.Text(new BaseComponent[]{toBungee((Component) hover.value())})));
+        }
+
+        for (Component child : component.children()) {
+            result.addExtra(toBungee(child));
+        }
+        return result;
+    }
+
+    private static Boolean toBoolean(Component component, TextDecoration decoration) {
+        TextDecoration.State state = component.decoration(decoration);
+        return state == TextDecoration.State.NOT_SET ? null : Boolean.valueOf(state == TextDecoration.State.TRUE);
     }
 
     public static void debug(String message) {

@@ -6,6 +6,7 @@ import com.Acrobot.ChestShop.Configuration.Messages;
 import com.Acrobot.ChestShop.Configuration.Properties;
 import com.Acrobot.ChestShop.Database.Account;
 import com.Acrobot.ChestShop.Events.AccountQueryEvent;
+import com.Acrobot.ChestShop.Events.Economy.CurrencyTransferEvent;
 import com.Acrobot.ChestShop.Events.TransactionEvent;
 import com.Acrobot.ChestShop.Events.TransactionEvent.TransactionType;
 import com.Acrobot.ChestShop.Signs.ChestShopSign;
@@ -17,6 +18,7 @@ import com.wfector.notifier.ChestShopNotifier;
 import com.wfector.notifier.HistoryEntry;
 import com.wfector.util.Time;
 import net.milkbowl.vault.economy.Economy;
+import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.OfflinePlayer;
@@ -38,6 +40,7 @@ import org.jetbrains.annotations.Nullable;
 
 import java.math.BigDecimal;
 import java.util.*;
+import java.util.logging.Level;
 
 public class CommandCsrefund implements TabExecutor {
 
@@ -65,10 +68,10 @@ public class CommandCsrefund implements TabExecutor {
             }
             if (ChestShopRefund.debug) {
                 ChestShopRefund.debug = false;
-                Lang.sendMessage(commandSender, Lang.DEBUG_ENABLED);
+                Lang.sendMessage(commandSender, Lang.DEBUG_DISABLED);
             } else {
                 ChestShopRefund.debug = true;
-                Lang.sendMessage(commandSender, Lang.DEBUG_DISABLED);
+                Lang.sendMessage(commandSender, Lang.DEBUG_ENABLED);
             }
             return true;
         }
@@ -129,9 +132,17 @@ public class CommandCsrefund implements TabExecutor {
             }
             Location location = transaction.getSign().getLocation();
 
+            // The amounts that really changed hands back then, which differ from the price if ChestShop taxed the transaction
+            CurrencyTransferEvent transfer = ChestShopRefund.transfers.get(transactionHash);
+            BigDecimal paid = transfer == null ? price : transfer.getAmountSent();
+            BigDecimal received = transfer == null ? price : transfer.getAmountReceived();
+            // Differs from the merchant if admin shops use a server economy account
+            UUID partner = transfer == null ? merchant : transfer.getPartner();
+            UUID taxAccount = ChestShopRefund.taxAccounts.get(transactionHash);
+
             if (type == TransactionType.BUY) {
                 // Merchant doesn't have enough money
-                if (!hasMoney(merchant, price)) {
+                if (!hasMoney(partner, received)) {
                     Messages.NOT_ENOUGH_MONEY_SHOP.sendWithPrefix(player);
                     return true;
                 }
@@ -157,18 +168,19 @@ public class CommandCsrefund implements TabExecutor {
                 }
 
                 // Container is full
-                if (container != null) {
-                    Inventory snapshot = container.getSnapshotInventory();
-                    for (ItemStack stack : items) {
-                        HashMap<Integer, ItemStack> remainder = snapshot.addItem(stack.clone());
-                        if (!remainder.isEmpty()) {
-                            Messages.NOT_ENOUGH_SPACE_IN_CHEST.sendWithPrefix(player);
-                            return true;
-                        }
-                    }
+                if (container != null && !fits(items, container.getInventory())) {
+                    Messages.NOT_ENOUGH_SPACE_IN_CHEST.sendWithPrefix(player);
+                    return true;
                 }
 
-                // Reverse transaction
+                // Reverse transaction, moving the money first because only that can fail
+                if (!moveMoney(partner, received, player.getUniqueId(), paid, taxAccount)) {
+                    Messages.CLIENT_DEPOSIT_FAILED.sendWithPrefix(player);
+                    return true;
+                }
+                ChestShopRefund.transactions.remove(transactionHash);
+                ChestShopRefund.transfers.remove(transactionHash);
+                ChestShopRefund.taxAccounts.remove(transactionHash);
                 for (ItemStack stack : items) {
                     player.getInventory().removeItem(stack.clone());
                 }
@@ -177,24 +189,21 @@ public class CommandCsrefund implements TabExecutor {
                         container.getInventory().addItem(stack.clone());
                     }
                 }
-                takeMoney(merchant, price);
-                giveMoney(player.getUniqueId(), price);
-                ChestShopRefund.transactions.remove(transactionHash);
 
                 // Send notifications
                 String merchantName = transaction.getOwnerAccount().getName();
                 String message = Lang.YOU_UNBOUGHT
-                        .replace("{player}", merchantName)
-                        .replace("{price}", com.Acrobot.ChestShop.Economy.Economy.formatBalance(price))
-                        .replace("{item}", ItemUtil.getItemList(items));
+                        .replace("{player}", Lang.escape(merchantName))
+                        .replace("{price}", Lang.escape(com.Acrobot.ChestShop.Economy.Economy.formatBalance(paid)))
+                        .replace("{item}", Lang.escape(ItemUtil.getItemList(items)));
                 Lang.sendMessage(player, message);
                 if (transaction.getOwner().isOnline()) {
                     Player owner = (Player) transaction.getOwner();
                     if (!Toggle.isIgnoring(owner.getUniqueId())) {
                         String ownerMessage = Lang.SOMEONE_UNBOUGHT
-                                .replace("{player}", player.getName())
-                                .replace("{price}", com.Acrobot.ChestShop.Economy.Economy.formatBalance(price))
-                                .replace("{item}", ItemUtil.getItemList(items));
+                                .replace("{player}", Lang.escape(player.getName()))
+                                .replace("{price}", Lang.escape(com.Acrobot.ChestShop.Economy.Economy.formatBalance(received)))
+                                .replace("{item}", Lang.escape(ItemUtil.getItemList(items)));
                         Lang.sendMessage(owner, ownerMessage);
                     }
                 }
@@ -205,7 +214,7 @@ public class CommandCsrefund implements TabExecutor {
             }
             if (type == TransactionType.SELL) {
                 // Client doesn't have enough money
-                if (!hasMoney(player.getUniqueId(), price)) {
+                if (!hasMoney(player.getUniqueId(), received)) {
                     Messages.NOT_ENOUGH_MONEY.sendWithPrefix(player);
                     return true;
                 }
@@ -231,7 +240,14 @@ public class CommandCsrefund implements TabExecutor {
                     }
                 }
 
-                // Reverse transaction
+                // Reverse transaction, moving the money first because only that can fail
+                if (!moveMoney(player.getUniqueId(), received, partner, paid, taxAccount)) {
+                    Messages.SHOP_DEPOSIT_FAILED.sendWithPrefix(player);
+                    return true;
+                }
+                ChestShopRefund.transactions.remove(transactionHash);
+                ChestShopRefund.transfers.remove(transactionHash);
+                ChestShopRefund.taxAccounts.remove(transactionHash);
                 if (container != null) {
                     for (ItemStack stack : items) {
                         container.getInventory().removeItem(stack.clone());
@@ -247,24 +263,21 @@ public class CommandCsrefund implements TabExecutor {
                         });
                     }
                 }
-                takeMoney(player.getUniqueId(), price);
-                giveMoney(merchant, price);
-                ChestShopRefund.transactions.remove(transactionHash);
 
                 // Send notifications
                 String merchantName = transaction.getOwnerAccount().getName();
                 String message = Lang.YOU_UNSOLD
-                        .replace("{player}", merchantName)
-                        .replace("{price}", com.Acrobot.ChestShop.Economy.Economy.formatBalance(price))
-                        .replace("{item}", ItemUtil.getItemList(items));
+                        .replace("{player}", Lang.escape(merchantName))
+                        .replace("{price}", Lang.escape(com.Acrobot.ChestShop.Economy.Economy.formatBalance(received)))
+                        .replace("{item}", Lang.escape(ItemUtil.getItemList(items)));
                 Lang.sendMessage(player, message);
                 if (transaction.getOwner().isOnline()) {
                     Player owner = (Player) transaction.getOwner();
                     if (!Toggle.isIgnoring(owner.getUniqueId())) {
                         String ownerMessage = Lang.SOMEONE_UNSOLD
-                                .replace("{player}", player.getName())
-                                .replace("{price}", com.Acrobot.ChestShop.Economy.Economy.formatBalance(price))
-                                .replace("{item}", ItemUtil.getItemList(items));
+                                .replace("{player}", Lang.escape(player.getName()))
+                                .replace("{price}", Lang.escape(com.Acrobot.ChestShop.Economy.Economy.formatBalance(paid)))
+                                .replace("{item}", Lang.escape(ItemUtil.getItemList(items)));
                         Lang.sendMessage(owner, ownerMessage);
                     }
                 }
@@ -289,8 +302,8 @@ public class CommandCsrefund implements TabExecutor {
      */
     @Nullable
     public Sign getSign(Location location, UUID merchant) {
-        location.getChunk().load(false);
-        World world = location.getWorld();
+        // Look the world up again, it could have been unloaded or reloaded since the transaction
+        World world = Bukkit.getWorld(location.getWorld().getUID());
         if (world == null) {
             Lang.debug("World not found");
             return null;
@@ -382,19 +395,74 @@ public class CommandCsrefund implements TabExecutor {
         return rsp.getProvider();
     }
 
-    public static void giveMoney(UUID uuid, BigDecimal amount) {
-        Economy econ = getEconomy();
-        if (econ == null) return;
-        if (NameManager.isAdminShop(uuid)) return;
-        econ.depositPlayer(Bukkit.getOfflinePlayer(uuid), amount.doubleValue());
+    /**
+     * Checks if all items fit into the inventory, without changing it
+     */
+    private static boolean fits(ItemStack[] items, Inventory inventory) {
+        ItemStack[] before = inventory.getStorageContents();
+        for (int i = 0; i < before.length; i++) {
+            if (before[i] != null) before[i] = before[i].clone();
+        }
+        boolean fits = true;
+        for (ItemStack stack : items) {
+            if (!inventory.addItem(stack.clone()).isEmpty()) {
+                fits = false;
+                break;
+            }
+        }
+        inventory.setStorageContents(before);
+        return fits;
     }
 
-    public static void takeMoney(UUID uuid, BigDecimal amount) {
+    /**
+     * Reverses a payment. Either everything is moved or nothing is.
+     *
+     * @param from  who received the payment
+     * @param taken the amount they received
+     * @param to    who sent the payment
+     * @param given the amount they sent, which is more than was received if there was a tax
+     * @param taxAccount who received the tax, or null if nobody did
+     * @return whether the money was moved
+     */
+    private static boolean moveMoney(UUID from, BigDecimal taken, UUID to, BigDecimal given, UUID taxAccount) {
+        BigDecimal tax = given.subtract(taken);
+        if (tax.signum() <= 0) taxAccount = null;
+
+        if (!takeMoney(from, taken)) return false;
+        if (taxAccount != null && !takeMoney(taxAccount, tax)) {
+            giveMoney(from, taken);
+            return false;
+        }
+        if (giveMoney(to, given)) return true;
+        giveMoney(from, taken);
+        if (taxAccount != null) giveMoney(taxAccount, tax);
+        return false;
+    }
+
+    public static boolean giveMoney(UUID uuid, BigDecimal amount) {
         Economy econ = getEconomy();
-        if (econ == null) return;
-        if (NameManager.isAdminShop(uuid)) return;
-        OfflinePlayer player = Bukkit.getOfflinePlayer(uuid);
-        econ.withdrawPlayer(player, amount.doubleValue());
+        if (econ == null) return false;
+        if (NameManager.isAdminShop(uuid) || amount.signum() == 0) return true;
+        try {
+            EconomyResponse response = econ.depositPlayer(Bukkit.getOfflinePlayer(uuid), amount.doubleValue());
+            return response.transactionSuccess();
+        } catch (Exception ex) {
+            ChestShopRefund.plugin.getLogger().log(Level.WARNING, "Could not give " + amount + " to " + uuid, ex);
+            return false;
+        }
+    }
+
+    public static boolean takeMoney(UUID uuid, BigDecimal amount) {
+        Economy econ = getEconomy();
+        if (econ == null) return false;
+        if (NameManager.isAdminShop(uuid) || amount.signum() == 0) return true;
+        try {
+            EconomyResponse response = econ.withdrawPlayer(Bukkit.getOfflinePlayer(uuid), amount.doubleValue());
+            return response.transactionSuccess();
+        } catch (Exception ex) {
+            ChestShopRefund.plugin.getLogger().log(Level.WARNING, "Could not take " + amount + " from " + uuid, ex);
+            return false;
+        }
     }
 
     public static boolean hasMoney(UUID uuid, BigDecimal amount) {
